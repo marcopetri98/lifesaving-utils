@@ -50,6 +50,15 @@ fi
 ################################################################################
 # Install basic dev tools
 ################################################################################
+################################################################################
+# Install singularity
+################################################################################
+sudo apt-get install -y \
+   git \
+   git-lfs
+
+git lfs install
+
 # Install uv for python
 curl -LsSf https://astral.sh/uv/install.sh | bash
 
@@ -122,7 +131,6 @@ sudo apt-get install -y \
    automake \
    cryptsetup \
    fuse2fs \
-   git \
    fuse3 \
    libfuse3-dev \
    libseccomp-dev \
