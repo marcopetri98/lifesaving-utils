@@ -6,11 +6,16 @@
 #
 # The command to run is passed as arguments and executed as "$@".
 #
-# As written, this is a long run on `normal` without preemption: a job array
-# whose tasks run one at a time (%1). Each task gets the partition's full
-# 1-day limit and must resume from the checkpoint left by the previous task.
-# 0-5%1 = up to 6 days. For a single job, drop --array and --open-mode and use
-# %x-%j instead of %x-%A_%a in --output/--error.
+# As written, this is a long run on `preemptable`: a job array whose tasks run
+# one at a time (%1). Each task gets the partition's full 5-day limit and
+# resumes from the checkpoint left by the previous one. 0-1%1 = up to 10 days.
+# For a run of at most 5 days, drop --array and --open-mode and use %x-%j
+# instead of %x-%A_%a in --output/--error.
+#
+# Any task may be preempted after its first 3 hours and requeued. It then
+# restarts from the first line of this script, so every line must be safe to
+# run again. With %1 a requeued task waits while another task of the array
+# runs; that is fine, because every task resumes from the latest checkpoint.
 #
 # The program must:
 #   - resume from its latest checkpoint when one exists;
@@ -21,21 +26,26 @@
 #
 # No --time on purpose: the partition default, which equals its maximum, applies.
 #
-# GPU: --gres pins the model chosen for the job (here an RTX PRO 6000), and
-# --comment=vram is at least the lower bound of that model's VRAM range, in
-# whole G or M, so no smaller model can match. Keep #SBATCH lines free of
-# trailing comments.
+# GPU: --gres and --comment=vram together set the VRAM tier, which decides
+# where the job may run and whom it may preempt (see "Choosing the GPU and
+# the VRAM declaration" in SKILL.md). Always pin the model of the node chosen
+# (caladan -> magrathea -> akira -> arrakis, the first that starts the job
+# within 5 minutes), so the job runs on its own tier and never borrows. Here:
+# an RTX A6000, so the job is preemptable_47g; vram is the node's lower bound
+# (25G here) or the measured peak plus margin if higher, at most the model's
+# capacity. Whole G or M only.
+# Keep #SBATCH lines free of trailing comments.
 
 #SBATCH --job-name=gpu_job
-#SBATCH --partition=normal
-#SBATCH --array=0-5%1
+#SBATCH --partition=preemptable
+#SBATCH --array=0-1%1
 #SBATCH --mem=32G
 #SBATCH --output=./logs/slurm/%x-%A_%a.out
 #SBATCH --error=./logs/slurm/%x-%A_%a.err
 #SBATCH --open-mode=append
-#SBATCH --gres=gpu:rtx_pro_6000:1
-#SBATCH --comment=vram=80G
-#SBATCH --cpus-per-gpu=16
+#SBATCH --gres=gpu:nvidia_rtx_a6000:1
+#SBATCH --comment=vram=30G
+#SBATCH --cpus-per-gpu=8
 #SBATCH --requeue
 #SBATCH --signal=B:USR1@600
 #SBATCH --mail-user=discord
@@ -50,7 +60,7 @@ source slurm/libraries_setup.sh
 # Create the mappings for the datasets
 source slurm/datasets_links.sh
 
-echo "[${SLURM_CLUSTER_NAME}] ${SLURM_JOB_NAME} (${SLURM_JOB_ID}) task ${SLURM_ARRAY_TASK_ID:-none} on ${SLURMD_NODENAME} at $(date -Is)"
+echo "[${SLURM_CLUSTER_NAME}] ${SLURM_JOB_NAME} (${SLURM_JOB_ID}) task ${SLURM_ARRAY_TASK_ID:-none} on ${SLURMD_NODENAME} at $(date -Is), restart ${SLURM_RESTART_COUNT:-0}"
 
 if [[ -n "${DONE_FILE:-}" && -f "$DONE_FILE" ]]; then
     echo "run already complete (${DONE_FILE} exists); exiting"
