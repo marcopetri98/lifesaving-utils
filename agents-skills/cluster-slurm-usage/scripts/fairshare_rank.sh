@@ -8,10 +8,11 @@
 #   very good  my FairShare beats more than 50% of all users on the cluster.
 #
 # The cluster uses Fair Tree with one share per user, so FairShare is a rank:
-# (1 + users with more decayed usage) / users. It only orders PENDING jobs
-# within a queue; it plays no role in preemption, which depends on QoS only.
-# Priority weight 10000 x FairShare; queue age adds 5000 over 7 days, so
-# 0.1 of FairShare is worth ~1.4 days of waiting.
+# (1 + users with more decayed usage) / users. It orders pending jobs of the
+# same queue and tier, and within a tier a pending job may preempt a running
+# one (past 3 h) whose priority is lower, i.e. whose owner had a worse
+# fair share when it started. Priority weight 10000 x FairShare; queue age no
+# longer counts (PriorityWeightAge=0 since 2026-12-18).
 #
 # Usage: fairshare_rank.sh [sshare-output-file [running-users-file]]
 #   Without arguments it runs `sshare -a` and `squeue -t R` itself; the files
@@ -77,5 +78,5 @@ fi
         printf "good (beats all or >70%% of comparison users): %s\n", good ? "yes" : "no"
         printf "very good (beats >50%% of all users): %s\n", very_good ? "yes" : "no"
         print "verdict: " (very_good ? "VERY GOOD" : (good ? "GOOD" : "NEITHER"))
-        printf "priority from fair share: %d (each 0.1 of FairShare = 1000 points = ~1.4 days of queue age)\n", 10000 * myfs
+        printf "priority from fair share: %d (each 0.1 of FairShare = 1000 points; tiers are 16000 apart)\n", 10000 * myfs
     }'

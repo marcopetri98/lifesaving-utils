@@ -22,7 +22,8 @@ Never run heavy computation on the login node itself: anything beyond
 inspecting files or compiling small things goes through `sbatch` or `srun`.
 
 **Sources.** This file was last checked against the live cluster on
-2026-12-18 (policy "efficient_policy_v.2.0", Slurm 25.11). The admins describe
+2026-12-22 (policy "efficient_policy_v.2.0" with the 2026-12-18 same-tier
+preemption change, Slurm 25.11.4). The admins describe
 the policy at
 <https://archettialberto.github.io/airlab_server_guidelines/docs/scheduling/>
 and `.../docs/slurm`. The guide is useful but not always precise. Where it,
@@ -137,39 +138,46 @@ Confirm the table against `sinfo` and
 on first use in a session (`scripts/cluster_status.sh` prints both). If the
 live values differ, follow them and tell the user.
 
-## The goal: start within minutes, never preemptable by other `preemptable` jobs
+## The goal: start fast on the smallest GPU that is enough
 
 The user's policy for GPU jobs on `preemptable`:
 
-- **Start fast:** within about 5 minutes of submission. Waiting longer is
-  acceptable only when no node can start the job within 5 minutes.
-- **Never borrow.** The job always runs on a GPU of **its own tier**: pin the
-  node's model and declare `vram` at the **lower end of that node's range**
-  (or the real need, if higher). Then no other `preemptable` job can preempt
-  it; only `debug` and `not_preemptable` jobs can (see "Preemption").
-- **Lowest node that achieves it.** Try the nodes from the smallest GPU up
-  and take the first one that can start the job within 5 minutes, idle or by
-  preempting lower-tier jobs:
+- **Use only the hardware the job needs.** The real peak VRAM (see "How to
+  choose") decides which nodes are allowed:
 
-  | Order | Node | Pin | Declare `vram` |
+  | Real peak VRAM per GPU | Allowed nodes | Pin | Declare `vram` |
   | --- | --- | --- | --- |
-  | 1 | caladan | `--gres=gpu:l4:N` | the real need (at most 22G) |
-  | 2 | magrathea | `--gres=gpu:quadro_rtx_6000:N` | `23G`, or the real need if higher (at most 24G) |
-  | 3 | akira | `--gres=gpu:nvidia_rtx_a6000:N` | `25G`, or the real need if higher (at most 47G) |
-  | 4 | arrakis | `--gres=gpu:rtx_pro_6000:N` | `48G`, or the real need if higher (at most 95G) |
+  | up to 22G | caladan **or** magrathea, whichever starts sooner | `l4` / `quadro_rtx_6000` | real need / `23G` |
+  | 23G – 24G | magrathea | `quadro_rtx_6000` | `23G`, or the real need if higher |
+  | 25G – 47G | akira | `nvidia_rtx_a6000` | `25G`, or the real need if higher |
+  | 48G – 95G | arrakis | `rtx_pro_6000` | `48G`, or the real need if higher |
 
-  Skip nodes whose GPUs are too small for the real need.
-- If no node can start it within 5 minutes, take the earliest start, in
-  5-minute steps, and among equal steps the earlier node in the order above.
-- Among equal options, fewer preempted jobs, then lower fair-share cost.
+  Never declare akira when caladan or magrathea is enough, and never declare
+  arrakis unless the job really needs more than 47G. The only exception is a
+  job that must run on specific hardware (the user says so, or the code
+  needs a feature of one model): pin that model.
+- **Between caladan and magrathea, take the one that starts sooner.** Compare
+  start times in 5-minute steps; when they are equal, take caladan, then the
+  option that preempts fewer jobs.
+- **Never borrow.** Always pin the node's model (`--gres=gpu:<model>:N`), so
+  the job runs at its node's own tier and no higher-tier job can reclaim
+  the GPU. Declare `vram` as in the table. A job at its own tier can still
+  be preempted after 3 hours by `debug` jobs and by same-tier jobs of users
+  with better fair share (see "Preemption").
+- **Very long waits must be reported.** If the allowed option that starts
+  first cannot start within about 2 hours (or its start is unknown), submit
+  it anyway and tell the user clearly: the estimated start, why
+  (e.g. "caladan: 4 L4 busy until 18:00; magrathea: no free RAM"), and,
+  for information, whether a larger node would start it sooner. Do not
+  switch to a larger node without the user's agreement.
 
 Act on this without asking: submit the chosen option, including when it
 preempts other users' jobs, and report it.
 
-The levers are the partition, the **VRAM declaration** (which sets the tier,
-see "Choosing the GPU and the VRAM declaration"), pinning a model, and the
-amount of RAM and CPUs requested. RAM is often the scarce resource: a node
-can show idle GPUs that no job can use because its RAM is already allocated.
+The levers are the node (and so the tier), the amount of RAM and CPUs
+requested, and the number of GPUs. RAM and CPUs are often the scarce
+resources: a node can show idle GPUs that no job can use because
+`cpu_only` jobs hold its CPUs and RAM.
 
 ## Decision policy
 
@@ -182,25 +190,25 @@ Apply the first rule that fits.
    `debug`. It has the highest priority and preempts `preemptable` jobs that
    have run more than 3 hours, so it usually starts first. It still waits for
    GPUs held by `preemptable` jobs in their first 3 hours. Interactive shell:
-   `srun -p debug --gres=gpu:1 --comment=vram=16G --mem=16G --cpus-per-gpu=4 --pty bash`
-   (adapt sizes as in "Choosing the GPU and the VRAM declaration").
-3. **Every other GPU job** → `preemptable`, submitted the way that starts
-   it soonest: follow "Starting fast on preemptable". Runs up to 5 days are
-   a single job. Longer runs are a chained array (`--array=0-<N-1>%1`,
+   `srun -p debug --gres=gpu:l4:1 --comment=vram=16G --mem=16G --cpus-per-gpu=4 --pty bash`
+   (adapt the model and sizes as in "The goal").
+3. **Every other GPU job** → `preemptable`, on the node chosen as in "The
+   goal", following "Starting on preemptable". Runs up to 5 days are a
+   single job. Longer runs are a chained array (`--array=0-<N-1>%1`,
    N = ceil(days / 5) + 1), see "Job scripts". The program must resume from
-   checkpoints, because any task may be requeued after its first 3 hours.
+   checkpoints and save one on SIGTERM, because any task may be preempted
+   after its first 3 hours with 5 minutes' warning.
 4. **`not_preemptable`** only when all of these hold: the queue is open, the
    run fits in 1 day (or a chained `%1` array of 1-day tasks), it needs at
    most 3 GPUs, and the program cannot checkpoint or the user asks for a run
    that is never interrupted. It costs 25% more fair share per GPU-hour, and
    an unpinned job there runs **only on the smallest model** matching its
-   VRAM (it never borrows), so it often starts later than `preemptable`.
-   Offer it to the user as the protected option rather than choosing it
-   silently.
+   VRAM (it never borrows). Offer it to the user as the protected option
+   rather than choosing it silently.
 5. **Program that cannot resume from checkpoints** and `not_preemptable` is
-   closed: use `preemptable` as above. Because the job lands on its own
-   tier, only `debug` jobs (1 hour, 1 GPU each) can preempt it. Tell the
-   user the remaining risk.
+   closed: use `preemptable` as above and tell the user the risk: after
+   3 hours the job can be preempted by `debug` jobs and by same-tier jobs of
+   users with better fair share, and it restarts from scratch.
 
 All GPUs of a job sit on one node, so the model caps the count: at most 8 L4
 or Quadro, 6 A6000 or RTX PRO.
@@ -229,11 +237,9 @@ into a **tier** and a QoS:
 - `--nodelist` must name exactly one of the four nodes and pins like `--gres`.
   `--constraint` and `--prefer` are rejected.
 
-The tier decides **where the job may run** and **whom it may preempt**: a
-higher tier can preempt lower-tier jobs (see "Preemption"). Raising the
-declaration therefore buys preemption power, at the price of giving up the
-smaller models. It does not change the bill: billing follows the GPU
-actually allocated, not the declaration.
+The tier decides **where the job may run**, **whom it may preempt** and its
+**priority** (see "Priority and fair share"). It does not change the bill:
+billing follows the GPU actually allocated.
 
 ### How to choose
 
@@ -241,138 +247,172 @@ actually allocated, not the declaration.
    peak from an earlier run of the same job (logs,
    `torch.cuda.max_memory_allocated()`, `nvidia-smi` output), a short `debug`
    run that measures it, or an estimate from model size, batch size and
-   precision. Add a safety margin of about 10–15%. This gives the **lowest
-   tier** the job can use. (`sacct` does not keep the comment, so read the
-   `vram` of a past job from your notes or logs, or from `squeue -o %k` while
-   it is still alive.)
-2. **Pick the node** in the order caladan → magrathea → akira → arrakis
-   (only nodes whose GPUs can hold the real peak), taking the first that can
-   start the job within 5 minutes; see "The goal" and "Starting fast on
-   preemptable".
-   Example: the job needs 20G. If caladan can start it now, submit
-   `--gres=gpu:l4:1 --comment=vram=20G`. If caladan has no free GPU or RAM
-   but magrathea can start it now by preempting a 22g job that has run for
-   more than 3 hours on a Quadro, submit
-   `--gres=gpu:quadro_rtx_6000:1 --comment=vram=23G`. Only if magrathea
-   cannot either, try akira with `vram=25G`, then arrakis with `vram=48G`.
+   precision. Add a safety margin of about 10–15%. (`sacct` does not keep the
+   comment, so read the `vram` of a past job from your notes or logs, or from
+   `squeue -o %k` while it is still alive.)
+2. **Pick the node** from the table in "The goal": caladan or magrathea for
+   up to 22G (whichever starts sooner), otherwise the single node that is
+   enough.
+   Example: the job needs 20G. caladan can start it in an hour, when L4 jobs
+   reach their time limits; magrathea can start it now. Submit
+   `--gres=gpu:quadro_rtx_6000:1 --comment=vram=23G`. If both say "in 6
+   hours", submit on caladan, tell the user about the wait, and mention that
+   akira could start it now; do not use akira on your own.
 3. **Always pin, never borrow.** Submit with `--gres=gpu:<model>:N` and the
-   `vram` from the table in "The goal". Pinning sets the tier to the node's
-   own, so the job never lands on a borrowed GPU that a higher tier could
-   reclaim after 3 hours, and the `vram` at the node's lower end keeps the
-   declaration consistent with that tier. Do not submit unpinned
-   `--gres=gpu:N` on `preemptable`: Slurm could place it on a larger GPU as
-   a borrower.
+   `vram` from the table. Do not submit unpinned `--gres=gpu:N` on
+   `preemptable`: Slurm could place it on a larger GPU as a borrower, which
+   any higher-tier job can reclaim after 3 hours.
 4. **Never declare more than one GPU offers** (`vram` above 95G is rejected)
    and write whole numbers in `G` or `M`, where 1G = 1024M: `vram=1536M`,
    never `vram=1.5G`. Near a boundary, write it in `M`.
 
-## Starting fast on preemptable
+## Starting on preemptable
 
 1. **Snapshot.** Run
    `bash scripts/preemptable_availability.sh -g <GPUs> -m <RAM> -c <CPUs> -v <peak VRAM>`
-   (also part of `scripts/cluster_status.sh`, which passes its arguments
-   on). It is self-contained, so from another machine it runs as
+   (add `-n <node>` when the job needs specific hardware). It is also part
+   of `scripts/cluster_status.sh`, which passes its arguments on, and it is
+   self-contained, so from another machine it runs as
    `ssh <host> 'bash -s' -- -g 1 -m 32G -c 8 -v 20G < scripts/preemptable_availability.sh`.
    It prints:
-   - whether `not_preemptable` is closed, drained nodes, and the priority a
-     new job of the user would get;
+   - whether `not_preemptable` is closed, drained nodes, how many users rank
+     better than the user in fair share, the priority a new job of the user
+     would get at each tier, and how many `cpu_only` jobs are pending;
    - per node: idle GPUs, idle CPUs and **unallocated RAM**, and whether the
      request fits now;
-   - every running `preemptable` job per node with its tier, run time and
-     whether it is past its 3-hour exemption (`borrowing` and `cpu-only`
-     are marked);
+   - every running `preemptable` job per node with its priority, run time
+     and whether a pinned job of the user there could preempt it (now, or
+     in how long);
    - pending GPU jobs that would be scheduled before the user's;
-   - **the options**, one per node that can hold the real VRAM, always
-     pinned at the node's own tier, sorted as in "The goal" (start time in
-     5-minute steps, then node order caladan → arrakis, then victims, then
-     cost): when the job could start (now on idle resources, now by
-     preempting named jobs, in ~Xh when enough victims pass 3 hours, or
-     never), the exact `--gres` and `--comment=vram` to submit, and its cost
-     per hour.
+   - **the options**, only for the allowed nodes, sorted as in "The goal":
+     when the job could start (now on idle resources; by preempting named
+     jobs, at least 5 minutes away; or at the latest when running jobs
+     reach their time limits), the exact `--gres` and `--comment=vram`, and
+     the cost per hour;
+   - a `WARNING` line when the best allowed option starts in more than
+     2 hours, and the other nodes' start times for information.
 2. **Pick** the first option. Do not ask the user, also when the option
    preempts other users' jobs. Note its victim list for the report. If it
-   is not caladan, say in the report why the smaller nodes could not start
-   the job within 5 minutes (e.g. "caladan: 2G RAM free").
-3. **Fit RAM and CPUs.** If the only thing missing is RAM, try a smaller
-   `--mem`: the measured peak (`sacct -j <id> -o MaxRSS`) plus 10–15%, and
-   rerun the snapshot with it. On caladan RAM is about 22.9G per GPU and on
-   magrathea about 31G per GPU, so 48G per GPU there strands GPUs.
+   printed the `WARNING`, follow "Very long waits must be reported".
+3. **Fit RAM and CPUs.** If the only thing missing is RAM or CPUs, try a
+   smaller `--mem` (the measured peak, `sacct -j <id> -o MaxRSS`, plus
+   10–15%) or fewer CPUs, and rerun the snapshot. On caladan RAM is about
+   22.9G per GPU and on magrathea about 31G per GPU, so 48G per GPU there
+   strands GPUs.
 4. **Confirm** with a dry run, which submits nothing but passes the
    submission checks:
    `sbatch --test-only -p preemptable --gres=gpu:<model>:N --comment=vram=<size> --mem=<mem> --cpus-per-gpu=<c> --wrap=true`.
    A start time within a minute or so means it starts now. A `Preempts:`
-   line means "likely to start now", whatever start time is printed: the
-   predicted times are unreliable when preemption is involved.
-5. **Submit right away** (the snapshot ages within minutes) and check after
-   a minute that the job is `R` with `squeue --me`. If it is still pending,
-   look at `scontrol show job <id>` and rerun the snapshot.
+   line means "starts after a preemption", about 5–10 minutes away,
+   whatever start time is printed.
+5. **Submit right away** (the snapshot ages within minutes) and check that
+   the job is `R` with `squeue --me`: after a minute when it fits on idle
+   resources, after about 10 minutes when it needs a preemption. If it is
+   still pending, look at `scontrol show job <id>` and rerun the snapshot.
 6. **Find who was actually preempted.** Once the job runs, read its start
    time and node (`squeue --me -o "%i %S %N"`) and list the jobs preempted
-   on that node around then:
+   on that node shortly before:
    `grep "JobState=PREEMPTED" /var/log/slurm/slurm_jobcomp.log | grep "NodeList=<node>" | tail`
-   (each line has `JobId`, `UserId`, `QOS` and `EndTime`; an `EndTime`
-   within a minute before your start means your job preempted it). Cross-check
-   with the victims the snapshot named:
+   (each line has `JobId`, `UserId`, `QOS` and `EndTime`). Cross-check with
+   the victims the snapshot named:
    `sacct -D -X -j <id1>,<id2> -o JobID,User,QOS,State,End` (`PREEMPTED`
-   state; `sacct -s PR` does not work here, filter the State column).
-   Report those jobs; if none shows up, say the job started without
-   preempting anyone.
+   state; `sacct -s PR` does not work here, filter the State column). A
+   preemption that started for your job goes through even if your job
+   starts elsewhere first, so report a victim whose `EndTime` falls up to
+   5 minutes after your start too. If none shows up, say the job started
+   without preempting anyone.
 7. **Resubmitting.** If a pending job of the user's would start much sooner
-   with another tier, pin or RAM, `scontrol update` cannot change it
-   (rejected by policy): propose to cancel and resubmit, following safety
-   rule 4.
+   on the other allowed node or with less RAM, `scontrol update` cannot
+   change it (rejected by policy): propose to cancel and resubmit,
+   following safety rule 4.
 
 ## Preemption
 
-- `PreemptType=preempt/qos`, `PreemptMode=REQUEUE`: a preempted job is
-  requeued and **restarts from the first line of its script**. Job scripts
-  must therefore be safe to run again and resume from checkpoints.
-- `debug` and `not_preemptable` jobs preempt any `preemptable` job.
-- A `preemptable_<tier>` job preempts only **lower tiers**:
-  `24g` → `22g`; `47g` → `22g`, `24g`; `95g` → `22g`, `24g`, `47g`.
-  `preemptable_22g` preempts nobody, and jobs of the same tier never preempt
-  each other. A preemptor only takes what it needs on the node it starts
-  on, so in practice the victims are lower-tier jobs borrowing that node's
-  GPUs, plus lower-tier jobs holding RAM or CPUs it needs.
-- **No `preemptable` job can be preempted in its first 3 hours**
-  (`PreemptExemptTime=03:00:00`), not even by `debug`.
-- Consequences:
-  - A job on a GPU of **its own tier** cannot be preempted by any other
-    `preemptable` job (nobody has a higher tier for that GPU). Only `debug`
-    and `not_preemptable` jobs can preempt it; while `not_preemptable` is
-    closed, that leaves `debug` jobs only.
-  - A job **borrowing** a larger GPU can be preempted after 3 hours by any
-    higher-tier job that needs that GPU.
-  - CPU-only jobs on `preemptable` are `preemptable_22g`: any higher tier
-    may preempt them to free RAM or CPUs, and does (CPU-only
-    `preemptable_22g` jobs appear as `PREEMPTED` in the job log on
-    2026-12-18).
-- **Fair share plays no role in preemption.** It only orders pending jobs.
-- Observed on 2026-12-17: job 40900 (`quadro_rtx_6000`, `vram=23G`, QoS
-  `preemptable_24g`) started 49 seconds after submission by preempting a
-  `preemptable_22g` job that had borrowed a Quadro and run for 4.5 hours.
+Live configuration (checked 2026-12-22): `PreemptType=preempt/qos`,
+`PreemptMode=PRIORITY,REQUEUE`, `PreemptParameters=send_user_signal`; every
+`preemptable_*` QoS has `PreemptMode=within,requeue`,
+`PreemptExemptTime=03:00:00` and `GraceTime=00:05:00`.
+
+- **Who can be preempted:** only `preemptable` jobs, and only after their
+  first 3 hours. `debug`, `not_preemptable` and `cpu_only` jobs never are.
+- **Who can preempt a `preemptable` job past 3 hours:**
+  - any `debug` or `not_preemptable` job that needs its resources;
+  - a pending `preemptable` job of a **higher tier** (`24g` → `22g`;
+    `47g` → `22g`, `24g`; `95g` → all lower), since a higher tier always has
+    higher priority;
+  - a pending `preemptable` job of the **same tier with higher priority**.
+    Within a tier, priority differs only by fair share, so this means a
+    user with better fair share (see "Priority and fair share"). Two jobs
+    with equal priority never preempt each other.
+- **Priorities are compared as stored.** A running job keeps the priority it
+  got when it started (requeued jobs get a new one when they start again).
+  A pending job's priority follows its owner's current fair share. So a
+  same-tier job preempts yours if its owner's fair share now is better than
+  yours was when your job started. In principle this can include your own
+  pending jobs, if your fair share has improved since.
+- **What a victim experiences:** at the moment of preemption Slurm sends
+  SIGTERM to the job's processes (`send_user_signal`) and sets its end time
+  to 5 minutes later. Then it is killed, requeued (`Restarts` +1, pending
+  with reason `BeginTime` for about 2 minutes) and later restarts **from the
+  first line of its script**. Jobs must save a checkpoint on SIGTERM within
+  5 minutes and resume from it. Preemption gives no other warning.
+- **What a preemptor experiences:** it starts only after the victim is gone,
+  so a start that needs preemption takes at least 5 minutes, and the
+  scheduler can take a few more minutes to trigger it.
+- **A preemption is not called off.** Once a victim got SIGTERM, it is
+  stopped even if the job that triggered it starts elsewhere or finishes
+  first. Observed 2026-12-22: test job 45048 (47g, akira) triggered the
+  preemption of rizzi's 47g job 44118 at about 11:40:43, started at
+  11:42:21 on CPUs freed by a finished `cpu_only` job, ended at 11:45:22,
+  and 44118 was still stopped and requeued at 11:45:46. The freed resources
+  can also go to a different pending job than the preemptor.
+- **CPU-only jobs on `preemptable`** are `preemptable_22g` and are preempted
+  to free RAM and CPUs too.
+- **Unexplained cases:** on 2026-12-21 two 24g jobs on magrathea were
+  recorded as `PREEMPTED` 2 seconds after starting, and a 47g job on akira
+  after 1h04m, both against the 3-hour exemption. `slurmctld.log` is
+  root-only, so the cause is unknown; treat the 3-hour exemption as likely,
+  not certain.
 - `--requeue` is forced on `preemptable` and `--no-requeue` is rejected.
   Use `--mail-type` with `REQUEUE` to be told.
+- The admins' helper `/usr/local/sbin/within-transition-check` lists running
+  jobs whose priority predates the 2026-12-18 rescale and that same-tier
+  jobs could therefore evict; "No job at risk." means the transition is over.
 
-## Judging fair share
+## Priority and fair share
 
-Fair share decides only the order of pending jobs within a queue. It does not
-help a job start on busy GPUs and plays no role in preemption, so it matters
-much less than the tier.
+Fair share now matters twice: it orders pending jobs within a queue, and it
+decides who may preempt whom within a tier.
 
-- Priority = 100000 × QoS/3000 + 10000 × FairShare + 5000 × min(age / 7 days, 1).
-  QoS priority is `debug` 3000, `not_preemptable` 2000, `cpu_only` 1500 and
-  1000 for every `preemptable_*` tier, so all `preemptable` jobs get the same
-  QoS term (33333) and differ only by fair share and age. Queues are
-  considered in the order `debug` ▸ `not_preemptable` ▸ `cpu_only` ▸
-  `preemptable` (PriorityTier 300, 200, 150, 50).
+- Priority = 100000 × QoS priority / 3000 + 10000 × FairShare. Queue age no
+  longer counts (`PriorityWeightAge=0` since 2026-12-18). QoS priorities and
+  the resulting base terms:
+
+  | QoS | Priority | Base term |
+  | --- | --- | --- |
+  | `debug` | 3000 | 100000 |
+  | `not_preemptable` | 2520 | 84000 |
+  | `cpu_only` | 1500 | 50000 |
+  | `preemptable_95g` | 2040 | 68000 |
+  | `preemptable_47g` | 1560 | 52000 |
+  | `preemptable_24g` | 1080 | 36000 |
+  | `preemptable_22g` | 600 | 20000 |
+
+  Tiers are 16000 apart, more than the whole fair-share range (0–10000), so
+  among pending `preemptable` jobs a higher tier always comes first, and
+  fair share only orders jobs of the same tier. Queues are considered in
+  the order `debug` ▸ `not_preemptable` ▸ `cpu_only` ▸ `preemptable`
+  (PriorityTier 300, 200, 150, 50), so pending `cpu_only` jobs get freed
+  CPUs and RAM before any `preemptable` job.
 - Fair share uses Fair Tree with one share per user (PhD, MSc and external
   alike), so `FairShare = (1 + number of users with more decayed usage) / N`,
-  with N the number of users (57 on 2026-12-18): a rank, not an amount.
+  with N the number of users (57 on 2026-12-22): a rank, not an amount.
   Many accounts have little or no usage and rank above everyone who works.
-- Usage halves every 7 days.
-- Translate it for the user: 0.1 of FairShare is worth 1000 priority points,
-  which equals about 1.4 days of waiting in the queue.
+  Usage halves every 7 days.
+- Example: your FairShare 0.35 gives a 47g job 55500. A running 47g job of
+  a user who had FairShare 0.21 when it started has 54100, so after its
+  first 3 hours your pinned A6000 job can preempt it; a 47g job of a user
+  with 0.50 could preempt yours.
 
 Run `bash scripts/fairshare_rank.sh`. It compares the user's `FairShare` with
 the **comparison users** (users with more `RawUsage` than the user, plus users
@@ -431,10 +471,13 @@ repository it belongs to, and its name ends in `.sbatch.sh`
   job used: `seff <jobid>` or `sacct -j <jobid> -o MaxRSS,TotalCPU,Elapsed`.
   Oversized `--mem` is the most common reason a job cannot start on idle
   GPUs.
-- `--signal=B:USR1@600` together with the template's trap forwards SIGUSR1 to
-  the program ten minutes before the time limit, so it can write a final
-  checkpoint. Preemption gives no such warning, so periodic checkpoints
-  remain the primary safeguard.
+- **Signals.** On preemption the job's processes get SIGTERM and have
+  5 minutes before they are killed; the program should save a checkpoint
+  on SIGTERM and exit. The batch script must not exit before the program
+  does, or the program is killed at once: the template's TERM trap forwards
+  the signal and keeps waiting. `--signal=B:USR1@600` with the template's
+  USR1 trap warns the program ten minutes before the time limit.
+  Periodic checkpoints remain the primary safeguard.
 - Never set `CUDA_VISIBLE_DEVICES`: Slurm already exposes only the job's
   GPUs. For multi-GPU jobs, check that the code uses all of them (e.g.
   `torch.cuda.device_count()`).
@@ -450,8 +493,14 @@ repository it belongs to, and its name ends in `.sbatch.sh`
     (`scontrol show node <n>`: `RealMemory` minus the `mem` in `AllocTRES`,
     or section 1 of the availability script).
   - `Resources`: no node has the GPUs, CPUs and RAM free.
+  - `Nodes required for job are DOWN, DRAINED or reserved for jobs in
+    higher priority partitions`: usually not a drained node, but freed
+    CPUs or RAM going to pending `cpu_only` jobs first. Check `sinfo -R`
+    and the node's idle CPUs.
   - `ReqNodeNotAvail`: the pinned node is busy or drained; rerun the
-    snapshot and move to the next node in the order (still pinned).
+    snapshot and consider the other allowed node (still pinned).
+  - `BeginTime` on a job that was running: it was just preempted and is
+    waiting about 2 minutes before it can be scheduled again.
   - `QOSMaxGRESPerUser`, `QOSMaxJobsPerUserLimit` and similar: a per-user
     limit on `debug` or `not_preemptable`.
 - **Start estimates are unreliable.** `sbatch --test-only` predicted a start
@@ -465,6 +514,9 @@ repository it belongs to, and its name ends in `.sbatch.sh`
   mail settings, hold and release still work.
 - A job that "started over" was preempted and requeued: check its log for
   the restart and `SLURM_RESTART_COUNT`.
+- A running job of the user whose `EndTime` in `scontrol show job` is
+  suddenly a few minutes away (long before its time limit) is being
+  preempted: it has received SIGTERM.
 - Follow logs with `tail -n 50 <logfile>`; do not leave `tail -f` running.
 - In a chained array, if a task fails for a reason that will repeat (a crash,
   not a time-out), the next task will fail the same way. Report it and,
@@ -489,19 +541,21 @@ Whenever you submitted jobs, your final message must also state:
   the number of tasks), GPU model and count, the `vram` declared and the
   real peak it covers, the resulting tier/QoS, CPUs and memory, the job
   script used and the job IDs.
-- **Why this node:** the nodes tried in order and why the smaller ones were
-  passed over (e.g. "caladan: 2G RAM free; magrathea: now, preempting
-  41398_0"), and whether the job is `R`.
+- **Why this node:** the allowed nodes compared and their start estimates
+  (e.g. "caladan: by ~1h when L4 jobs end; magrathea: in ~10 min,
+  preempting 44831"), and whether the job is `R`. If the start is more than
+  about 2 hours away, say so prominently, with the reason and, for
+  information, how soon a larger node could start it.
 - **Preempted jobs:** every job your submission preempted, with job ID,
-  owner and QoS (from step 6 of "Starting fast on preemptable"), or "none".
+  owner and QoS (from step 6 of "Starting on preemptable"), or "none".
   This is a notification, not a question.
-- **Risk:** the job runs on its own tier, so only `debug` and
-  `not_preemptable` jobs can preempt it; say whether `not_preemptable` is
-  open.
+- **Risk:** after its first 3 hours the job can be preempted by `debug`
+  jobs, by `not_preemptable` jobs (say whether that queue is open) and by
+  same-tier jobs of users with better fair share (say how many such users
+  have jobs queued or running, from the snapshot).
 - **Fair share:** the verdict (`VERY GOOD`, `GOOD` or `NEITHER`) with the
   numbers behind it, e.g. "GOOD: beats 9 of 12 comparison users (75%),
-  18 of 56 other users overall (32%)", and what it means in days of queue age
-  if the job is pending.
+  18 of 56 other users overall (32%)".
 
 ## Cluster details
 

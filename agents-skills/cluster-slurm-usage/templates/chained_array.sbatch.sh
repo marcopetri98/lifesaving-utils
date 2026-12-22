@@ -12,14 +12,16 @@
 # For a run of at most 5 days, drop --array and --open-mode and use %x-%j
 # instead of %x-%A_%a in --output/--error.
 #
-# Any task may be preempted after its first 3 hours and requeued. It then
-# restarts from the first line of this script, so every line must be safe to
-# run again. With %1 a requeued task waits while another task of the array
+# Any task may be preempted after its first 3 hours: it gets SIGTERM, has
+# 5 minutes to save a checkpoint, then is killed and requeued. It restarts
+# from the first line of this script, so every line must be safe to run
+# again. With %1 a requeued task waits while another task of the array
 # runs; that is fine, because every task resumes from the latest checkpoint.
 #
 # The program must:
 #   - resume from its latest checkpoint when one exists;
-#   - save checkpoints periodically and on SIGUSR1 (sent 10 min before the limit);
+#   - save checkpoints periodically, on SIGUSR1 (sent 10 min before the time
+#     limit) and on SIGTERM (preemption: then exit within 5 minutes);
 #   - when finished, create the file named by $DONE_FILE (if set), so that the
 #     remaining array tasks exit at once. Pass it with
 #     sbatch --export=ALL,DONE_FILE=runs/<name>/DONE ...
@@ -28,12 +30,13 @@
 #
 # GPU: --gres and --comment=vram together set the VRAM tier, which decides
 # where the job may run and whom it may preempt (see "Choosing the GPU and
-# the VRAM declaration" in SKILL.md). Always pin the model of the node chosen
-# (caladan -> magrathea -> akira -> arrakis, the first that starts the job
-# within 5 minutes), so the job runs on its own tier and never borrows. Here:
-# an RTX A6000, so the job is preemptable_47g; vram is the node's lower bound
-# (25G here) or the measured peak plus margin if higher, at most the model's
-# capacity. Whole G or M only.
+# the VRAM declaration" in SKILL.md). Always pin the model of the smallest
+# node that is enough (up to 22G: caladan or magrathea, whichever starts
+# sooner; 23-24G magrathea; 25-47G akira; 48-95G arrakis), so the job runs on
+# its own tier and never borrows. Here: an RTX A6000 for a 30G peak, so the
+# job is preemptable_47g; vram is the node's lower bound (25G here) or the
+# measured peak plus margin if higher, at most the model's capacity. Whole G
+# or M only. The sbatch command line overrides --gres and --comment.
 # Keep #SBATCH lines free of trailing comments.
 
 #SBATCH --job-name=gpu_job
@@ -70,10 +73,13 @@ fi
 "$@" &
 child=$!
 
-# Forward the pre-time-limit warning to the program so it can checkpoint,
-# and stop it cleanly if the job is cancelled or preempted.
+# Forward the pre-time-limit warning (USR1) and the preemption/cancel signal
+# (TERM) to the program, and keep waiting for it: if this script exited now,
+# the program would be killed before it could save its checkpoint. On
+# preemption Slurm also signals the program directly; a second TERM is harmless
+# if the program handles it idempotently.
 trap 'kill -USR1 "$child" 2>/dev/null || true' USR1
-trap 'kill -TERM "$child" 2>/dev/null || true; exit 143' TERM
+trap 'kill -TERM "$child" 2>/dev/null || true' TERM
 
 # A trapped signal interrupts `wait`; keep waiting until the program really exits.
 status=0

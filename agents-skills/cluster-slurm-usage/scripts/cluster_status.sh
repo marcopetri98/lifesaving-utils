@@ -21,9 +21,11 @@ done
 
 echo
 echo "== Preemption settings =="
-scontrol show config 2>/dev/null | grep -E '^(PreemptType|PreemptMode)' | tr -s ' '
-sacctmgr -n -P show qos format=Name,MaxTRESPU,MaxJobsPU,PreemptExemptTime 2>/dev/null \
-    | awk -F'|' '$1 ~ /^(debug|not_preemptable|cpu_only|preemptable_)/ { printf "qos %-16s per-user=%-14s jobs=%-3s exempt=%s\n", $1, $2 == "" ? "-" : $2, $3 == "" ? "-" : $3, $4 == "" ? "-" : $4 }'
+scontrol show config 2>/dev/null | grep -E '^(PreemptType|PreemptMode|PreemptParameters|PriorityWeight(QOS|FairShare|Age)) ' | tr -s ' '
+sacctmgr -n -P show qos format=Name,Priority,MaxTRESPU,MaxJobsPU,PreemptMode,PreemptExemptTime,GraceTime 2>/dev/null \
+    | awk -F'|' 'function d(x) { return x == "" ? "-" : x }
+        $1 ~ /^(debug|not_preemptable|cpu_only|preemptable_)/ {
+            printf "qos %-16s prio=%-5s per-user=%-14s jobs=%-3s mode=%-15s exempt=%-9s grace=%s\n", $1, d($2), d($3), d($4), d($5), d($6), d($7) }'
 
 echo
 echo "== Where can a preemptable job start, and what would it preempt? =="
